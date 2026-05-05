@@ -1,0 +1,392 @@
+name: Tahaluf Shared Infra Terraform Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: "Select target environment boundary"
+        required: true
+        type: choice
+        options:
+          - dev-shared
+          - qa-shared
+          - staging-shared
+          - nonprod-externalapps
+          - production-shared
+          - prod-externalapps
+
+      component:
+        description: "Select infrastructure component to deploy"
+        required: true
+        type: choice
+        options:
+          - all
+          - resource_group
+          - log_analytics
+          - network
+          - acr
+          - keyvault
+          - storage_account
+          - postgresql
+          - sql_managed_instance
+          - aks
+          - application_gateway
+
+      action:
+        description: "Select Terraform action"
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+
+env:
+  TF_VERSION: "1.9.8"
+  ARM_USE_OIDC: "true"
+
+jobs:
+  terraform-plan:
+    name: "Plan ► ${{ inputs.target_environment }} ► ${{ inputs.component }}"
+    runs-on: ubuntu-latest
+
+    environment: tahaluf-${{ inputs.target_environment }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    outputs:
+      tf_working_dir: ${{ steps.paths.outputs.tf_working_dir }}
+      state_key: ${{ steps.state.outputs.state_key }}
+      subscription_id: ${{ steps.sub.outputs.subscription_id }}
+      apply_environment: ${{ steps.applyenv.outputs.apply_environment }}
+      target_args: ${{ steps.tftarget.outputs.target_args }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target subscription
+        id: sub
+        shell: bash
+        run: |
+          case "${{ inputs.target_environment }}" in
+            dev-shared|qa-shared|staging-shared|nonprod-externalapps)
+              SUB_ID="${{ vars.NONPROD_SUBSCRIPTION_ID }}"
+              ;;
+            production-shared|prod-externalapps)
+              SUB_ID="${{ vars.PROD_SUBSCRIPTION_ID }}"
+              ;;
+            *)
+              echo "::error::Invalid target environment selected"
+              exit 1
+              ;;
+          esac
+
+          echo "subscription_id=$SUB_ID" >> "$GITHUB_OUTPUT"
+          echo "Resolved target subscription for ${{ inputs.target_environment }}"
+
+      - name: Resolve apply approval environment
+        id: applyenv
+        shell: bash
+        run: |
+          case "${{ inputs.target_environment }}" in
+            dev-shared|qa-shared|staging-shared|nonprod-externalapps)
+              echo "apply_environment=terraform-tahaluf-nonprod-apply" >> "$GITHUB_OUTPUT"
+              ;;
+            production-shared|prod-externalapps)
+              echo "apply_environment=terraform-tahaluf-prod-apply" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Invalid target environment selected"
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve Terraform working directory
+        id: paths
+        shell: bash
+        run: |
+          TF_DIR="environments/${{ inputs.target_environment }}"
+
+          if [[ ! -d "$TF_DIR" ]]; then
+            echo "::error::Terraform directory does not exist: $TF_DIR"
+            exit 1
+          fi
+
+          echo "tf_working_dir=$TF_DIR" >> "$GITHUB_OUTPUT"
+          echo "Terraform working directory: $TF_DIR"
+
+      - name: Derive backend state key
+        id: state
+        shell: bash
+        run: |
+          case "${{ inputs.target_environment }}" in
+            dev-shared)
+              KEY="dev-shared/tahaluf-uaen-dev-shared-infra.tfstate"
+              ;;
+            qa-shared)
+              KEY="qa-shared/tahaluf-uaen-qa-shared-infra.tfstate"
+              ;;
+            staging-shared)
+              KEY="staging-shared/tahaluf-uaen-staging-shared-infra.tfstate"
+              ;;
+            nonprod-externalapps)
+              KEY="nonprod-externalapps/tahaluf-uaen-nonprod-externalapps-infra.tfstate"
+              ;;
+            production-shared)
+              KEY="production-shared/tahaluf-uaen-prod-shared-infra.tfstate"
+              ;;
+            prod-externalapps)
+              KEY="prod-externalapps/tahaluf-uaen-prod-externalapps-infra.tfstate"
+              ;;
+            *)
+              echo "::error::Invalid target environment selected"
+              exit 1
+              ;;
+          esac
+
+          echo "state_key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "Terraform state key: $KEY"
+
+      - name: Resolve Terraform target
+        id: tftarget
+        shell: bash
+        run: |
+          case "${{ inputs.component }}" in
+            all)
+              echo "target_args=" >> "$GITHUB_OUTPUT"
+              ;;
+            resource_group)
+              echo "target_args=-target=module.resource_group" >> "$GITHUB_OUTPUT"
+              ;;
+            log_analytics)
+              echo "target_args=-target=module.log_analytics" >> "$GITHUB_OUTPUT"
+              ;;
+            network)
+              echo "target_args=-target=module.network" >> "$GITHUB_OUTPUT"
+              ;;
+            acr)
+              echo "target_args=-target=module.acr" >> "$GITHUB_OUTPUT"
+              ;;
+            keyvault)
+              echo "target_args=-target=module.keyvault" >> "$GITHUB_OUTPUT"
+              ;;
+            storage_account)
+              echo "target_args=-target=module.storage_account" >> "$GITHUB_OUTPUT"
+              ;;
+            postgresql)
+              echo "target_args=-target=module.postgresql_flexible" >> "$GITHUB_OUTPUT"
+              ;;
+            sql_managed_instance)
+              echo "target_args=-target=module.sql_managed_instance" >> "$GITHUB_OUTPUT"
+              ;;
+            aks)
+              echo "target_args=-target=module.aks" >> "$GITHUB_OUTPUT"
+              ;;
+            application_gateway)
+              echo "target_args=-target=module.application_gateway" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Invalid component selected"
+              exit 1
+              ;;
+          esac
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ steps.sub.outputs.subscription_id }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ steps.paths.outputs.tf_working_dir }}
+        env:
+          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ steps.sub.outputs.subscription_id }}
+        run: |
+          terraform init \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="tenant_id=${{ vars.AZURE_TENANT_ID }}" \
+            -backend-config="client_id=${{ vars.AZURE_CLIENT_ID }}" \
+            -backend-config="subscription_id=${{ vars.MGMT_SUBSCRIPTION_ID }}" \
+            -backend-config="resource_group_name=${{ vars.BACKEND_RG }}" \
+            -backend-config="storage_account_name=${{ vars.BACKEND_SA }}" \
+            -backend-config="container_name=${{ vars.BACKEND_CONTAINER }}" \
+            -backend-config="key=${{ steps.state.outputs.state_key }}" \
+            -reconfigure \
+            -input=false
+
+      - name: Terraform Format Check
+        working-directory: ${{ steps.paths.outputs.tf_working_dir }}
+        run: |
+          terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        working-directory: ${{ steps.paths.outputs.tf_working_dir }}
+        env:
+          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ steps.sub.outputs.subscription_id }}
+        run: |
+          terraform validate
+
+      - name: Terraform Plan
+        working-directory: ${{ steps.paths.outputs.tf_working_dir }}
+        env:
+          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ steps.sub.outputs.subscription_id }}
+        shell: bash
+        run: |
+          set -o pipefail
+
+          terraform plan \
+            ${{ steps.tftarget.outputs.target_args }} \
+            -out=tfplan \
+            -input=false \
+            -no-color \
+            2>&1 | tee plan-output.txt
+
+      - name: Publish plan summary
+        if: always()
+        working-directory: ${{ steps.paths.outputs.tf_working_dir }}
+        shell: bash
+        run: |
+          {
+            echo "## Terraform Plan Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Target Environment | \`${{ inputs.target_environment }}\` |"
+            echo "| Component | \`${{ inputs.component }}\` |"
+            echo "| Action | \`${{ inputs.action }}\` |"
+            echo "| Working Directory | \`${{ steps.paths.outputs.tf_working_dir }}\` |"
+            echo "| State Key | \`${{ steps.state.outputs.state_key }}\` |"
+            echo "| Target Subscription | \`${{ steps.sub.outputs.subscription_id }}\` |"
+            echo "| Triggered By | \`${{ github.actor }}\` |"
+            echo "| Run ID | \`${{ github.run_id }}\` |"
+            echo ""
+            echo "### Plan Output"
+            echo '```hcl'
+            if [ -f tfplan ]; then
+              terraform show -no-color tfplan
+            elif [ -f plan-output.txt ]; then
+              cat plan-output.txt
+            else
+              echo "Plan output not available."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ inputs.target_environment }}-${{ inputs.component }}-${{ github.run_id }}
+          path: |
+            ${{ steps.paths.outputs.tf_working_dir }}/tfplan
+            ${{ steps.paths.outputs.tf_working_dir }}/.terraform.lock.hcl
+            ${{ steps.paths.outputs.tf_working_dir }}/plan-output.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  terraform-apply:
+    name: "Apply ► ${{ inputs.target_environment }} ► ${{ inputs.component }}"
+    runs-on: ubuntu-latest
+    needs: terraform-plan
+
+    if: |
+      needs.terraform-plan.result == 'success' &&
+      inputs.action == 'apply'
+
+    environment: ${{ needs.terraform-plan.outputs.apply_environment }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ needs.terraform-plan.outputs.subscription_id }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ inputs.target_environment }}-${{ inputs.component }}-${{ github.run_id }}
+          path: ${{ needs.terraform-plan.outputs.tf_working_dir }}
+
+      - name: Terraform Init
+        working-directory: ${{ needs.terraform-plan.outputs.tf_working_dir }}
+        env:
+          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ needs.terraform-plan.outputs.subscription_id }}
+        run: |
+          terraform init \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="tenant_id=${{ vars.AZURE_TENANT_ID }}" \
+            -backend-config="client_id=${{ vars.AZURE_CLIENT_ID }}" \
+            -backend-config="subscription_id=${{ vars.MGMT_SUBSCRIPTION_ID }}" \
+            -backend-config="resource_group_name=${{ vars.BACKEND_RG }}" \
+            -backend-config="storage_account_name=${{ vars.BACKEND_SA }}" \
+            -backend-config="container_name=${{ vars.BACKEND_CONTAINER }}" \
+            -backend-config="key=${{ needs.terraform-plan.outputs.state_key }}" \
+            -reconfigure \
+            -input=false
+
+      - name: Terraform Apply
+        working-directory: ${{ needs.terraform-plan.outputs.tf_working_dir }}
+        env:
+          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ needs.terraform-plan.outputs.subscription_id }}
+        run: |
+          terraform apply \
+            -auto-approve \
+            -input=false \
+            tfplan
+
+      - name: Publish apply summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Terraform Apply Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Target Environment | \`${{ inputs.target_environment }}\` |"
+            echo "| Component | \`${{ inputs.component }}\` |"
+            echo "| Working Directory | \`${{ needs.terraform-plan.outputs.tf_working_dir }}\` |"
+            echo "| State Key | \`${{ needs.terraform-plan.outputs.state_key }}\` |"
+            echo "| Approval Environment | \`${{ needs.terraform-plan.outputs.apply_environment }}\` |"
+            echo "| Run ID | \`${{ github.run_id }}\` |"
+            echo "| Status | \`${{ job.status }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
