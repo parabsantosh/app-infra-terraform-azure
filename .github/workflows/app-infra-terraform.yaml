@@ -45,8 +45,8 @@ env:
   ARM_USE_OIDC: "true"
 
 jobs:
-  terraform-plan:
-    name: "Plan ► ${{ inputs.target_environment }} ► ${{ inputs.component }}"
+  terraform:
+    name: "${{ inputs.action }} ► ${{ inputs.target_environment }} ► ${{ inputs.component }}"
     runs-on: ubuntu-latest
 
     environment: tahaluf-${{ inputs.target_environment }}
@@ -54,13 +54,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-
-    outputs:
-      tf_working_dir: ${{ steps.paths.outputs.tf_working_dir }}
-      state_key: ${{ steps.state.outputs.state_key }}
-      subscription_id: ${{ steps.sub.outputs.subscription_id }}
-      apply_environment: ${{ steps.applyenv.outputs.apply_environment }}
-      target_args: ${{ steps.tftarget.outputs.target_args }}
 
     steps:
       - name: Checkout repository
@@ -85,23 +78,6 @@ jobs:
 
           echo "subscription_id=$SUB_ID" >> "$GITHUB_OUTPUT"
           echo "Resolved target subscription for ${{ inputs.target_environment }}"
-
-      - name: Resolve apply approval environment
-        id: applyenv
-        shell: bash
-        run: |
-          case "${{ inputs.target_environment }}" in
-            dev-shared|qa-shared|staging-shared|nonprod-externalapps)
-              echo "apply_environment=terraform-tahaluf-nonprod-apply" >> "$GITHUB_OUTPUT"
-              ;;
-            production-shared|prod-externalapps)
-              echo "apply_environment=terraform-tahaluf-prod-apply" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "::error::Invalid target environment selected"
-              exit 1
-              ;;
-          esac
 
       - name: Resolve Terraform working directory
         id: paths
@@ -259,24 +235,39 @@ jobs:
             -no-color \
             2>&1 | tee plan-output.txt
 
-      - name: Publish plan summary
+      - name: Terraform Apply
+        if: inputs.action == 'apply'
+        working-directory: ${{ steps.paths.outputs.tf_working_dir }}
+        env:
+          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ steps.sub.outputs.subscription_id }}
+        run: |
+          terraform apply \
+            -auto-approve \
+            -input=false \
+            tfplan
+
+      - name: Publish Terraform Summary
         if: always()
         working-directory: ${{ steps.paths.outputs.tf_working_dir }}
         shell: bash
         run: |
           {
-            echo "## Terraform Plan Summary"
+            echo "## Terraform Execution Summary"
             echo ""
             echo "| Field | Value |"
             echo "|-------|-------|"
+            echo "| Action | \`${{ inputs.action }}\` |"
             echo "| Target Environment | \`${{ inputs.target_environment }}\` |"
             echo "| Component | \`${{ inputs.component }}\` |"
-            echo "| Action | \`${{ inputs.action }}\` |"
             echo "| Working Directory | \`${{ steps.paths.outputs.tf_working_dir }}\` |"
             echo "| State Key | \`${{ steps.state.outputs.state_key }}\` |"
             echo "| Target Subscription | \`${{ steps.sub.outputs.subscription_id }}\` |"
             echo "| Triggered By | \`${{ github.actor }}\` |"
             echo "| Run ID | \`${{ github.run_id }}\` |"
+            echo "| Status | \`${{ job.status }}\` |"
             echo ""
             echo "### Plan Output"
             echo '```hcl'
@@ -288,105 +279,4 @@ jobs:
               echo "Plan output not available."
             fi
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload plan artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tfplan-${{ inputs.target_environment }}-${{ inputs.component }}-${{ github.run_id }}
-          path: |
-            ${{ steps.paths.outputs.tf_working_dir }}/tfplan
-            ${{ steps.paths.outputs.tf_working_dir }}/.terraform.lock.hcl
-            ${{ steps.paths.outputs.tf_working_dir }}/plan-output.txt
-          retention-days: 7
-          if-no-files-found: error
-
-  terraform-apply:
-    name: "Apply ► ${{ inputs.target_environment }} ► ${{ inputs.component }}"
-    runs-on: ubuntu-latest
-    needs: terraform-plan
-
-    if: |
-      needs.terraform-plan.result == 'success' &&
-      inputs.action == 'apply'
-
-    environment: ${{ needs.terraform-plan.outputs.apply_environment }}
-
-    permissions:
-      id-token: write
-      contents: read
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Azure Login using OIDC
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ needs.terraform-plan.outputs.subscription_id }}
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-
-      - name: Download plan artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: tfplan-${{ inputs.target_environment }}-${{ inputs.component }}-${{ github.run_id }}
-          path: ${{ needs.terraform-plan.outputs.tf_working_dir }}
-
-      - name: Terraform Init
-        working-directory: ${{ needs.terraform-plan.outputs.tf_working_dir }}
-        env:
-          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
-          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          ARM_SUBSCRIPTION_ID: ${{ needs.terraform-plan.outputs.subscription_id }}
-        run: |
-          terraform init \
-            -backend-config="use_oidc=true" \
-            -backend-config="use_azuread_auth=true" \
-            -backend-config="tenant_id=${{ vars.AZURE_TENANT_ID }}" \
-            -backend-config="client_id=${{ vars.AZURE_CLIENT_ID }}" \
-            -backend-config="subscription_id=${{ vars.MGMT_SUBSCRIPTION_ID }}" \
-            -backend-config="resource_group_name=${{ vars.BACKEND_RG }}" \
-            -backend-config="storage_account_name=${{ vars.BACKEND_SA }}" \
-            -backend-config="container_name=${{ vars.BACKEND_CONTAINER }}" \
-            -backend-config="key=${{ needs.terraform-plan.outputs.state_key }}" \
-            -reconfigure \
-            -input=false
-
-      - name: Terraform Apply
-        working-directory: ${{ needs.terraform-plan.outputs.tf_working_dir }}
-        env:
-          ARM_USE_OIDC: ${{ env.ARM_USE_OIDC }}
-          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          ARM_SUBSCRIPTION_ID: ${{ needs.terraform-plan.outputs.subscription_id }}
-        run: |
-          terraform apply \
-            -auto-approve \
-            -input=false \
-            tfplan
-
-      - name: Publish apply summary
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "## Terraform Apply Summary"
-            echo ""
-            echo "| Field | Value |"
-            echo "|-------|-------|"
-            echo "| Target Environment | \`${{ inputs.target_environment }}\` |"
-            echo "| Component | \`${{ inputs.component }}\` |"
-            echo "| Working Directory | \`${{ needs.terraform-plan.outputs.tf_working_dir }}\` |"
-            echo "| State Key | \`${{ needs.terraform-plan.outputs.state_key }}\` |"
-            echo "| Approval Environment | \`${{ needs.terraform-plan.outputs.apply_environment }}\` |"
-            echo "| Run ID | \`${{ github.run_id }}\` |"
-            echo "| Status | \`${{ job.status }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
